@@ -754,22 +754,15 @@ class LowerBatchedSequencePassTest(unittest.TestCase):
         CheckOffGraphKVStepWidthPass(b"0:0", layout="batched-sequence")
 
 
-class _FlatLayer(torch.nn.Module):
-    def forward(self, q, k, v, position):
-        return torch.ops.kvcache.update_and_attend(
-            q, k, v, position, 0, SCALE, torch.bfloat16
-        )
+# Layer 0's update_and_attend; the manifest makes it a flat layer.
+_FlatLayer = _DraftRing
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 @unittest.skipUnless(IS_LINUX, "reads /proc/self/statm")
 class BatchedSequenceCompileHostMemoryTest(unittest.TestCase):
-    """Compiling a method must not hold its declared KV storage on the host.
-
-    The storage is declared at the maximum capacity of every column, which
-    for production geometry is far beyond what any step touches, and the
-    runtime supplies it. AOTI keeps an initial value of every lifted buffer
-    for the whole compile; dense zeros there cost the whole declared pool.
+    """Lowering one batched-sequence layer grows host memory by well under
+    the size of its declared KV storage, which the runtime supplies.
     """
 
     CAPACITY = 1 << 16
@@ -777,6 +770,20 @@ class BatchedSequenceCompileHostMemoryTest(unittest.TestCase):
     MAX_WRITE = 8
 
     def test_declared_storage_stays_off_the_host(self) -> None:
+        # K and V of one layer: 1 GiB each. Dense zeros would grow the host by
+        # the whole 2 GiB; the limit leaves the compile itself half of that.
+        declared = 2 * self.CAPACITY * (self.MAX_SEQS + 1) * N_KV_HEADS * HEAD_DIM * 2
+        limit = declared // 2
+        # 8 GiB: fits the 24 GB A10G that runs unittest-cuda, and A100/H100.
+        priming_bytes = 4 * declared
+        # Blocks the caching allocator holds count as used until released.
+        torch.cuda.empty_cache()
+        free, _ = torch.cuda.mem_get_info()
+        if free < priming_bytes:
+            self.skipTest(
+                f"needs {priming_bytes >> 30} GiB of free GPU memory to prime the "
+                f"allocator's peak, has {free >> 30} GiB"
+            )
         manifest = json.dumps(
             {
                 "version": 1,
@@ -796,16 +803,18 @@ class BatchedSequenceCompileHostMemoryTest(unittest.TestCase):
             dynamic_shapes=({2: t}, {2: t}, {2: t}, {0: t}),
             strict=False,
         )
-        # K and V of one layer: 1 GiB each. Dense zeros would grow the host by
-        # the whole 2 GiB; the limit leaves the compile itself half of that.
-        declared = 2 * self.CAPACITY * (self.MAX_SEQS + 1) * k[0, :, 0].numel() * 2
-        limit = declared // 2
-        # Autotuning a kernel that writes the storage protects it with a GPU
-        # clone, or with a pinned host copy when the clone would raise the
-        # GPU high-water mark. A model's weights raise that mark first; so
-        # does this, which keeps the measurement to the compile's own copies.
-        # Releasing the block keeps the mark but not the reservation.
-        torch.empty(4 * declared, dtype=torch.uint8, device="cuda")
+        # Inductor's autotuner protects a kernel's written arguments from its
+        # benchmark launches: it clones each on the GPU, or copies it to pinned
+        # host memory when the clone would push GPU allocation past its
+        # recorded peak. The storage is written, so in a fresh process the
+        # copy would land in host memory and be measured here. A block
+        # allocated and then freed raises the recorded peak without holding
+        # memory, which leaves the clones room under it on the GPU: the test
+        # keeps that pinned-copy path out of what it measures on purpose. The
+        # cleanup resets the peak for later tests in this process.
+        self.addCleanup(torch.cuda.reset_peak_memory_stats)
+        priming = torch.empty(priming_bytes, dtype=torch.uint8, device="cuda")
+        del priming
         torch.cuda.empty_cache()
         import torch._inductor.config as inductor_config
 
@@ -822,9 +831,16 @@ class BatchedSequenceCompileHostMemoryTest(unittest.TestCase):
                                     "forward"
                                 ),
                                 CompileSpec(OFFGRAPH_KV_COMPILE_SPEC, manifest),
+                                # The step width names the delegate's input
+                                # order, which partitioning decides: here the
+                                # method's own (q, k, v, position), so
+                                # position is input 3.
                                 CompileSpec(
                                     OFFGRAPH_KV_STEP_WIDTH_COMPILE_SPEC, b"3:0"
                                 ),
+                                # Runtime-owned storage is declared without
+                                # bytes; low-memory mode is what compiles such
+                                # constants, as every off-graph export does.
                                 CompileSpec("low_memory_mode", b"ON"),
                             ]
                         )
