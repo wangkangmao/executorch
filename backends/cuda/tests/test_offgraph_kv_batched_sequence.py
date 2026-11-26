@@ -750,8 +750,9 @@ class LowerBatchedSequencePassTest(unittest.TestCase):
 
     def test_step_width_pass_accepts_the_packed_layout(self) -> None:
         with self.assertRaises(ValueError):
-            CheckOffGraphKVStepWidthPass(b"0:0", layout="paged")
+            CheckOffGraphKVStepWidthPass(b"0:0", layout="pages")
         CheckOffGraphKVStepWidthPass(b"0:0", layout="batched-sequence")
+        CheckOffGraphKVStepWidthPass(b"0:0", layout="paged")
 
 
 # Layer 0's update_and_attend; the manifest makes it a flat layer.
