@@ -593,6 +593,18 @@ private constructor(
   }
 
   /**
+   * Prefill the KV cache with the given [LlmImage], e.g. one created via [LlmImage.fromBitmap].
+   * Equivalent to calling [prefillImages] with the image's data and dimensions.
+   *
+   * @param image Input image
+   * @throws ExecutorchRuntimeException if the prefill failed
+   */
+  @Experimental
+  fun prefillImages(image: LlmImage) {
+    prefillImages(image.data, image.width, image.height, image.channels)
+  }
+
+  /**
    * Prefill a multimodal Module with the given normalized image input via a direct ByteBuffer. The
    * buffer data is accessed directly without JNI array copies, unlike [prefillImages]. The
    * ByteBuffer must contain normalized float pixel data in CHW format with at least channels *
